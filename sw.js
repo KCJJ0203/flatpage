@@ -5,7 +5,7 @@
  * VERSION on any release and the whole shell is replaced atomically. Nothing
  * this worker touches is user data — scans never leave the page.
  */
-const VERSION = 'flatpage-v9';
+const VERSION = 'flatpage-v10';
 
 /**
  * The OCR engine, cached separately and deliberately without a version.
@@ -69,7 +69,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(keys
-        .filter((k) => k !== VERSION && k !== ENGINE_CACHE)
+        .filter((k) => k.startsWith('flatpage') && k !== VERSION && k !== ENGINE_CACHE)
         .map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
