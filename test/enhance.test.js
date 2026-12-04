@@ -227,3 +227,149 @@ test('original mode is left untouched by flattening', () => {
   const { img } = syntheticPage(120, 90);
   assert.deepEqual(cornerLevels(applyMode(img, 'original')), cornerLevels(img));
 });
+
+// --- Scan background normalisation ---------------------------------------
+//
+// The defect these cover (docs/findings, 2026-09-09, "a crease turns into a
+// black stripe"): Sauvola compares each pixel with its neighbourhood, so a
+// fold's shadow narrower than its window reads as ink and goes solid black.
+// Scan now divides the page by a stroke-scale paper level first.
+
+import { closing, normaliseBackground } from '../src/enhance.js';
+
+/** A V-shaped fold shadow down the page at x = cx, `valley` deep at its centre. */
+function withFold(img, cx, halfWidth, valley) {
+  const out = { width: img.width, height: img.height, data: new Uint8ClampedArray(img.data) };
+  for (let y = 0; y < img.height; y++) {
+    for (let x = Math.max(0, cx - halfWidth); x <= Math.min(img.width - 1, cx + halfWidth); x++) {
+      const f = valley + (1 - valley) * (Math.abs(x - cx) / (halfWidth + 1));
+      const i = (y * img.width + x) * 4;
+      for (let c = 0; c < 3; c++) out.data[i + c] = img.data[i + c] * f;
+    }
+  }
+  return out;
+}
+
+/** Black fraction of a binarised image inside columns [x0, x1). */
+const blackInColumns = (img, x0, x1) => {
+  let black = 0;
+  for (let y = 0; y < img.height; y++) {
+    for (let x = x0; x < x1; x++) if (img.data[(y * img.width + x) * 4] === 0) black++;
+  }
+  return black / (img.height * (x1 - x0));
+};
+
+test('closing fills a dark line narrower than its window and keeps a wide dark block whole', () => {
+  const w = 40, h = 30;
+  const grey = new Uint8Array(w * h).fill(200);
+  for (let y = 0; y < h; y++) grey[y * w + 5] = 30;                  // 1px line
+  for (let y = 0; y < h; y++) for (let x = 20; x < 35; x++) grey[y * w + x] = 30; // 15px block
+  const out = closing(grey, w, h, 2);
+  for (let y = 0; y < h; y++) {
+    assert.equal(out[y * w + 5], 200, 'the thin line should be filled in');
+    assert.equal(out[y * w + 19], 200, 'paper beside the block stays paper');
+    assert.equal(out[y * w + 20], 30, 'the block keeps its edge exactly');
+    assert.equal(out[y * w + 34], 30, 'the block keeps its far edge exactly');
+  }
+});
+
+test('closing along one axis only fills what is short along that axis', () => {
+  const w = 40, h = 40;
+  const grey = new Uint8Array(w * h).fill(200);
+  for (let y = 0; y < h; y++) for (let x = 18; x < 22; x++) grey[y * w + x] = 50; // a long vertical band
+  const acrossRows = closing(grey, w, h, 4, { vertical: false });
+  const acrossCols = closing(grey, w, h, 4, { horizontal: false });
+  assert.equal(acrossRows[20 * w + 20], 200, 'a horizontal window spans the band and fills it');
+  assert.equal(acrossCols[20 * w + 20], 50, 'a vertical window runs along the band and keeps it');
+});
+
+test('closing does not mutate its input', () => {
+  const grey = new Uint8Array([200, 10, 200, 200, 10, 200, 200, 10, 200]);
+  const before = Array.from(grey);
+  closing(grey, 3, 3, 1);
+  assert.deepEqual(Array.from(grey), before);
+});
+
+test('Sauvola alone turns a fold shadow into a black stripe (the defect)', () => {
+  const { img } = syntheticPage(400, 300, { shading: 0 });
+  const folded = withFold(img, 200, 8, 0.55);
+  const stripe = blackInColumns(adaptiveThreshold(folded), 196, 205);
+  assert.ok(stripe > 0.25, `fixture must reproduce the stripe, got ${(stripe * 100).toFixed(0)}% black`);
+});
+
+test('scan mode keeps a fold shadow white', () => {
+  const { img } = syntheticPage(400, 300, { shading: 0 });
+  const folded = withFold(img, 200, 8, 0.55);
+  const clean = blackInColumns(applyMode(img, 'scan'), 196, 205);
+  const stripe = blackInColumns(applyMode(folded, 'scan'), 196, 205);
+  assert.ok(stripe <= clean + 0.05,
+    `the fold strip should read like the clean page: ${(stripe * 100).toFixed(1)}% black vs ${(clean * 100).toFixed(1)}%`);
+});
+
+test('scan mode keeps ink on both sides of a hard shadow edge, and no stripe along the edge', () => {
+  const { img, strokes } = syntheticPage(400, 300, { shading: 0 });
+  // The right half of the page under a hard shadow: 50% darker, sharp edge.
+  for (let y = 0; y < 300; y++) {
+    for (let x = 200; x < 400; x++) {
+      const i = (y * 400 + x) * 4;
+      for (let c = 0; c < 3; c++) img.data[i + c] *= 0.5;
+    }
+  }
+  const out = applyMode(img, 'scan');
+  let hit = 0;
+  for (const p of strokes) if (out.data[p * 4] === 0) hit++;
+  assert.ok(hit / strokes.size > 0.9, `strokes recovered ${(hit / strokes.size * 100).toFixed(1)}%`);
+  // Columns either side of the edge, between the strokes.
+  const edge = blackInColumns(out, 196, 205);
+  const away = blackInColumns(out, 100, 109);
+  assert.ok(edge <= away + 0.05,
+    `the shadow edge should not draw a line: ${(edge * 100).toFixed(1)}% black vs ${(away * 100).toFixed(1)}% elsewhere`);
+});
+
+test('scan mode still recovers strokes on an unevenly lit page', () => {
+  const { img, strokes } = syntheticPage(200, 150, { shading: 100 });
+  const out = applyMode(img, 'scan');
+  let hit = 0;
+  let falsePositive = 0;
+  for (let p = 0; p < 200 * 150; p++) {
+    const isBlack = out.data[p * 4] === 0;
+    if (strokes.has(p) && isBlack) hit++;
+    if (!strokes.has(p) && isBlack) falsePositive++;
+  }
+  assert.ok(hit / strokes.size > 0.9, `recall ${(hit / strokes.size * 100).toFixed(1)}%`);
+  assert.ok(falsePositive < strokes.size * 0.35, `${falsePositive} false black pixels`);
+});
+
+test('normaliseBackground lifts shadowed paper to white but keeps ink dark', () => {
+  const { img, strokes } = syntheticPage(400, 300, { shading: 110 });
+  const out = normaliseBackground(img);
+  for (const [x, y] of [[5, 5], [394, 5], [5, 294], [394, 294], [200, 80]]) {
+    assert.ok(level(out, x, y) >= 240, `paper at (${x},${y}) should be near white, got ${Math.round(level(out, x, y))}`);
+  }
+  let lifted = 0;
+  for (const p of strokes) {
+    const x = p % 400;
+    const y = (p - x) / 400;
+    if (level(out, x, y) > 160) lifted++;
+  }
+  assert.ok(lifted / strokes.size < 0.05, `${lifted} of ${strokes.size} stroke pixels washed out`);
+});
+
+test('normaliseBackground caps its gain so a dark bar wider than a stroke survives scan mode', () => {
+  // Wider than the stroke-scale closing and long, so the paper level follows
+  // it down; narrower than Sauvola's window, so Scan used to keep it black.
+  // Without the gain cap the division would lift it to white.
+  const img = blank(200, 200, [250, 250, 250]);
+  fillRect(img, 65, 60, 10, 80, [20, 20, 20]);
+  assert.ok(level(normaliseBackground(img), 70, 100) < 80, 'the block must stay dark after normalising');
+  assert.equal(getPixel(applyMode(img, 'scan'), 70, 100)[0], 0, 'and come out black in Scan');
+});
+
+test('normaliseBackground does not mutate its input and returns grey', () => {
+  const img = colourChart(30, 30);
+  const before = getPixel(img, 3, 3);
+  const out = normaliseBackground(img);
+  assert.deepEqual(getPixel(img, 3, 3), before);
+  const [r, g, b, a] = getPixel(out, 3, 3);
+  assert.ok(r === g && g === b && a === 255);
+});

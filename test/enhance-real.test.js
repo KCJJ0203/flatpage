@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
-import { adaptiveThreshold } from '../src/enhance.js';
+import { adaptiveThreshold, applyMode } from '../src/enhance.js';
 
 const dir = new URL('./fixtures/pages/', import.meta.url);
 
@@ -83,6 +83,25 @@ if (files.length === 0) {
         `${file} produced almost no ink (${(fraction * 100).toFixed(2)}%) — text was lost`);
       assert.ok(fraction < 0.35,
         `${file} produced ${(fraction * 100).toFixed(1)}% black — the page has gone muddy`);
+    });
+
+    // Scan mode divides the page by its paper level before Sauvola, to stop
+    // folds and shadow edges turning black. That must not cost real ink: on a
+    // real page it should keep nearly everything Sauvola alone found.
+    test(`${file}: scan mode keeps the ink Sauvola alone finds`, () => {
+      const { image } = load(file);
+      const plain = adaptiveThreshold(image);
+      const scan = applyMode(image, 'scan');
+      let ink = 0;
+      let kept = 0;
+      for (let i = 0; i < plain.data.length; i += 4) {
+        if (plain.data[i] === 0) { ink++; if (scan.data[i] === 0) kept++; }
+      }
+      assert.ok(kept / ink > 0.9,
+        `${file}: scan mode kept only ${(kept / ink * 100).toFixed(1)}% of the ink`);
+      const fraction = blackFraction(scan);
+      assert.ok(fraction > 0.005 && fraction < 0.35,
+        `${file}: scan mode produced ${(fraction * 100).toFixed(2)}% black`);
     });
 
     test(`${file}: the page margins stay white`, () => {

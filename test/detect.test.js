@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { detectPageQuad, otsuThreshold } from '../src/detect.js';
-import { blank, pageOnDesk } from './helpers/pixels.js';
+import {
+  detectPageQuad, explainPageQuad, otsuThreshold, convexHull, largestQuad, edgeSupport,
+} from '../src/detect.js';
+import { blank, pageOnDesk, insideQuad, setPixel, getPixel } from './helpers/pixels.js';
 
 const q = (...pts) => pts.map(([x, y]) => ({ x, y }));
 
@@ -95,4 +97,141 @@ test('never returns a self-intersecting or reflected quad', () => {
 test('survives a degenerately small image without throwing', () => {
   assert.doesNotThrow(() => detectPageQuad(blank(3, 2, [200, 200, 200])));
   assert.doesNotThrow(() => detectPageQuad(blank(1, 1, [10, 10, 10])));
+});
+
+// --- hardening: hull corners, closing, lighting, and the edge check ---------
+
+/** Multiply every pixel by f(x, y) — a shadow falling on desk and page alike. */
+const shade = (img, f) => {
+  for (let y = 0; y < img.height; y++) {
+    for (let x = 0; x < img.width; x++) {
+      const [r, g, b] = getPixel(img, x, y);
+      const m = f(x, y);
+      setPixel(img, x, y, [r * m, g * m, b * m]);
+    }
+  }
+  return img;
+};
+
+test('convexHull keeps only the outer corners of a filled square', () => {
+  const pts = [];
+  for (let y = 0; y <= 10; y++) for (let x = 0; x <= 10; x++) pts.push({ x, y });
+  const hull = convexHull(pts);
+  assert.equal(hull.length, 4);
+  const key = (p) => `${p.x},${p.y}`;
+  assert.deepEqual(hull.map(key).sort(), ['0,0', '0,10', '10,0', '10,10']);
+});
+
+test('largestQuad picks the four true corners out of a hull with extra vertices', () => {
+  // A quad with its corners slightly chamfered, as a pixel region's hull is.
+  const hull = convexHull([
+    { x: 2, y: 0 }, { x: 98, y: 0 }, { x: 100, y: 2 }, { x: 100, y: 78 },
+    { x: 98, y: 80 }, { x: 2, y: 80 }, { x: 0, y: 78 }, { x: 0, y: 2 }, { x: 50, y: 0 },
+  ]);
+  const quad = largestQuad(hull);
+  assert.equal(quad.length, 4);
+  for (const [cx, cy] of [[0, 0], [100, 0], [100, 80], [0, 80]]) {
+    const nearest = Math.min(...quad.map((p) => Math.hypot(p.x - cx, p.y - cy)));
+    assert.ok(nearest <= 3, `no corner of ${JSON.stringify(quad)} near (${cx},${cy})`);
+  }
+});
+
+test('edgeSupport is high on the page edge and low on a quad drawn inside the paper', () => {
+  const want = q([40, 30], [360, 30], [360, 270], [40, 270]);
+  const img = pageOnDesk(400, 300, want);
+  const level = new Float64Array(400 * 300);
+  for (let p = 0; p < level.length; p++) level[p] = img.data[p * 4];
+  const onEdge = edgeSupport(level, 400, 300, want, 3, 50);
+  assert.ok(onEdge.every((v) => v > 0.9), `true quad support ${onEdge}`);
+  const inside = edgeSupport(level, 400, 300, q([80, 60], [320, 60], [320, 240], [80, 240]), 3, 50);
+  assert.ok(inside.every((v) => v < 0.1), `inner quad support ${inside}`);
+});
+
+/** A page on a desk with a fold shadow `width` px wide and 45% deep down x = 200. */
+const creasedPage = (want, width) => {
+  const img = pageOnDesk(400, 300, want);
+  const x0 = 200 - Math.floor(width / 2);
+  for (let y = 0; y < 300; y++) {
+    for (let x = x0; x < x0 + width; x++) {
+      if (!insideQuad(want, x + 0.5, y + 0.5)) continue;
+      const [v] = getPixel(img, x, y);
+      setPixel(img, x, y, [v * 0.55, v * 0.55, v * 0.55]);
+    }
+  }
+  return img;
+};
+
+test('a dark crease across the page does not split it', () => {
+  const want = q([60, 40], [340, 40], [340, 260], [60, 260]);
+  const img = creasedPage(want, 5);
+  const got = detectPageQuad(img);
+  assert.ok(got, `a creased page should still be found: ${JSON.stringify(explainPageQuad(img).attempts)}`);
+  assert.ok(maxCornerError(got, want) <= 3, `corners off by ${maxCornerError(got, want).toFixed(1)}px`);
+});
+
+test('a crease too wide to close is never mistaken for the page edge', () => {
+  // Wider than the closing, so the mask does split in two. Half a page is a
+  // perfectly good quad with a strong edge along the crease; only the far
+  // probe, which finds paper again beyond the crease, can refuse it.
+  // Big enough that each half alone passes the minimum-area check.
+  const want = q([20, 15], [380, 15], [380, 285], [20, 285]);
+  const got = detectPageQuad(creasedPage(want, 11));
+  if (got) {
+    assert.ok(maxCornerError(got, want) <= 5,
+      `a quad was returned, so it has to be the whole page: off by ${maxCornerError(got, want).toFixed(1)}px`);
+  }
+});
+
+test('a page half in soft shadow is found whole, not as its lit part', () => {
+  const want = q([70, 44], [338, 26], [370, 268], [46, 246]);
+  const img = shade(pageOnDesk(400, 300, want), (x, y) => {
+    // Darkens towards the bottom-left, 45% at full depth, soft across ~70px.
+    const t = Math.max(0, Math.min(1, ((y / 300 - x / 400) + 0.12) / 0.24));
+    return 1 - 0.45 * t * t * (3 - 2 * t);
+  });
+  const got = detectPageQuad(img);
+  assert.ok(got, `the page should be found: ${JSON.stringify(explainPageQuad(img).attempts)}`);
+  assert.ok(maxCornerError(got, want) <= 5, `corners off by ${maxCornerError(got, want).toFixed(1)}px`);
+});
+
+test('a page on a nearly-white desk is found', () => {
+  const want = q([60, 40], [340, 40], [340, 260], [60, 260]);
+  const got = detectPageQuad(pageOnDesk(400, 300, want, { paper: 228, desk: 205, noise: 3 }));
+  assert.ok(got, 'a 23-level step is a real edge, if a faint one');
+  assert.ok(maxCornerError(got, want) <= 3, `corners off by ${maxCornerError(got, want).toFixed(1)}px`);
+});
+
+test('a page whose corner runs out of the frame gets that corner at the frame edge', () => {
+  // The bottom-left corner is at x = -20, outside the photo.
+  const want = q([80, 30], [360, 40], [350, 270], [-20, 250]);
+  const got = detectPageQuad(pageOnDesk(400, 300, want));
+  assert.ok(got, 'the page is still clearly there');
+  assert.ok(maxCornerError(got.slice(0, 3), want.slice(0, 3)) <= 3,
+    `in-frame corners off by ${maxCornerError(got.slice(0, 3), want.slice(0, 3)).toFixed(1)}px`);
+  assert.ok(got[3].x === 0 && Math.abs(got[3].y - 250) <= 6, `clipped corner at ${JSON.stringify(got[3])}`);
+});
+
+test('returns null rather than a wrong quad when the page touches bright clutter', () => {
+  // Paper-white tiles of a patterned cloth touch the page, so the brightest
+  // region is page and tiles fused. The old detector returned that blob's
+  // corners with confidence; the edge check must refuse it.
+  const want = q([110, 70], [290, 70], [290, 230], [110, 230]);
+  const img = pageOnDesk(400, 300, want, { paper: 235, desk: 60 });
+  for (let y = 0; y < 300; y++) {
+    for (let x = 0; x < 400; x++) {
+      if (insideQuad(want, x + 0.5, y + 0.5)) continue;
+      if ((Math.floor(x / 50) + Math.floor(y / 50)) % 2 === 0) setPixel(img, x, y, [232, 232, 232]);
+    }
+  }
+  const got = detectPageQuad(img);
+  if (got) {
+    assert.ok(maxCornerError(got, want) <= 5,
+      `a quad was returned, so it has to be the page: off by ${maxCornerError(got, want).toFixed(1)}px`);
+  }
+});
+
+test('explainPageQuad says why it gave up', () => {
+  const { quad, attempts } = explainPageQuad(blank(200, 150, [210, 210, 210]));
+  assert.equal(quad, null);
+  assert.ok(attempts.length >= 1 && attempts.every((a) => typeof a.reason === 'string'));
 });
