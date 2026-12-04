@@ -278,3 +278,64 @@ test('explainPageQuad says why it gave up', () => {
   assert.equal(quad, null);
   assert.ok(attempts.length >= 1 && attempts.every((a) => typeof a.reason === 'string'));
 });
+
+// --- the edge attempt: pages the brightness attempts cannot isolate -----------
+
+/**
+ * Pages lying in a wire basket: bright 2px wires every 12px on a dark floor,
+ * touching the pages all round. The wires join everything bright into one
+ * region that is nothing like a quad, so both brightness attempts give up; the
+ * pages' own straight sides are still there for the edge attempt. `white(x, y)`
+ * marks background that is paper-white instead.
+ */
+const basket = (pages, white = () => false) => {
+  const img = blank(400, 300, [50, 50, 50]);
+  for (let y = 0; y < 300; y++) {
+    for (let x = 0; x < 400; x++) {
+      const j = ((x * 73856093) ^ (y * 19349663)) % 9 - 4;
+      let v = 50 + j;
+      if (pages.some((p) => insideQuad(p, x + 0.5, y + 0.5)) || white(x + 0.5, y + 0.5)) v = 240 + j;
+      else if (x % 12 < 2 || y % 12 < 2) v = 215;
+      setPixel(img, x, y, [v, v, v]);
+    }
+  }
+  return img;
+};
+
+test('a page on a busy wire background is found by its edges', () => {
+  const want = q([95, 62], [318, 40], [338, 236], [78, 250]);
+  const { quad, attempts } = explainPageQuad(basket([want]));
+  assert.ok(attempts[0].reason && attempts[1].reason, 'both brightness attempts should give up here');
+  assert.ok(quad, `the page should be found by its edges: ${JSON.stringify(attempts)}`);
+  assert.equal(attempts.at(-1).lighting, 'plain, edges');
+  assert.ok(maxCornerError(quad, want) <= 3, `corners off by ${maxCornerError(quad, want).toFixed(1)}px: ${JSON.stringify(quad)}`);
+});
+
+test('the edge attempt returns null when one side of the page has no edge', () => {
+  // The same page, but everything below the line of its bottom side is a
+  // paper-white cloth. That line is a real edge out on the cloth, so the edge
+  // attempt does have four lines; along the page itself it is white on white.
+  // Three real sides and a guessed fourth is not a page found.
+  const want = q([95, 62], [318, 40], [338, 236], [78, 250]);
+  const belowBottom = (x, y) => (y - 250) * (338 - 78) - (236 - 250) * (x - 78) > 0;
+  const { quad, attempts } = explainPageQuad(basket([want], belowBottom));
+  assert.equal(quad, null, `no quad should be returned: ${JSON.stringify(attempts)}`);
+  assert.match(attempts.at(-1).reason, /^no quad of [4-9] straight edges/);
+});
+
+test('the edge attempt returns null when two different pages both pass', () => {
+  // Two equal sheets side by side: each is a perfectly good quad, and which
+  // one the user meant is a guess.
+  const a = q([30, 60], [180, 45], [192, 240], [42, 252]);
+  const b = q([215, 50], [365, 62], [355, 255], [205, 245]);
+  const { quad, attempts } = explainPageQuad(basket([a, b]));
+  assert.equal(quad, null, `no quad should be returned: ${JSON.stringify(attempts)}`);
+  assert.match(attempts.at(-1).reason, /^two different edge quads pass/);
+});
+
+test('a page the brightness attempts find never reaches the edge attempt', () => {
+  const want = q([70, 44], [338, 26], [370, 268], [46, 246]);
+  const { quad, attempts } = explainPageQuad(pageOnDesk(400, 300, want));
+  assert.ok(quad);
+  assert.ok(attempts.every((a) => a.lighting !== 'plain, edges'));
+});

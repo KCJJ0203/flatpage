@@ -2,10 +2,10 @@
  * Finding the page in a photograph.
  *
  * This is deliberately not general-purpose quadrilateral detection. The app
- * only ever sees one kind of scene: a bright sheet of paper, roughly filling
- * the frame, against a darker desk. Leaning on that lets the whole thing be a
- * histogram, a flood fill and a convex hull — no edge detector, no contour
- * tracing, no dependency.
+ * only ever sees one kind of scene: a bright sheet of paper against a darker
+ * surround. Leaning on that lets the main path be a histogram, a flood fill and
+ * a convex hull, with a small Sobel-and-Hough line finder behind it for busy
+ * backgrounds — no contour tracing, no dependency.
  *
  * The result is a suggestion, never a decision. Every check below can return
  * null, and null means the caller opens the manual editor on its default quad
@@ -29,9 +29,16 @@
  * its own large-scale lighting, which lifts a page half in shadow back above
  * the desk. The first attempt whose quad passes the edge check wins.
  *
- * Known limitation (fix 2 territory): a page whose own edge is in deep shadow,
- * or that sits on a background as bright and busy as itself, is not found —
- * it is reported as not found, which is the point.
+ * Only if both fail, a third attempt looks for the outline instead of the
+ * blob (see "the edge attempt" below): straight edges, the quads they make,
+ * and the same edge check on the best of them. That finds a page on a busy
+ * surface that the brightness attempts cannot isolate, and leaves every page
+ * they do find exactly where they found it.
+ *
+ * Known limitation: a page whose own edge is in deep shadow, that runs out of
+ * the frame on more than a corner, or whose outline is darker than the desk
+ * round it (a notebook's cover rim on a white table), is not found — it is
+ * reported as not found, which is the point.
  */
 
 import { boxMean, closing } from './enhance.js';
@@ -496,6 +503,380 @@ function attempt(grey, width, height, checkBorder) {
   return { quad: quad.map((p) => ({ x: clamp(p.x, width - 1), y: clamp(p.y, height - 1) })), support };
 }
 
+// --- the edge attempt ---------------------------------------------------------
+//
+// The two attempts above find the page as the brightest blob, which fails when
+// it is not: a page on a patterned cloth, in a wire basket, beside another
+// sheet. This one looks for the page's outline instead: Sobel edges, straight
+// lines through them (a Hough transform), and every quad four of those lines
+// make, ranked by how much of each side the edges actually cover. The best
+// quads then face exactly the honesty check the brightness attempts face —
+// edgeSupport, the same offset, the same step, MIN_SUPPORT on every side — so
+// a quad from here is held to the same bar as one from there.
+
+/**
+ * Below this share of the frame an edge-found quad is not believed. Lower than
+ * MIN_AREA: a small bright blob is often not a page, but four straight sides
+ * with a paper/desk step under each are, and a page shot from further off (one
+ * lying in a shopping basket, say) covers well under a quarter of the frame.
+ */
+const EDGE_MIN_AREA = 0.1;
+/**
+ * Each edge pixel votes for lines within this many degrees of its own gradient
+ * direction. Where clutter touches a page side it bends the gradient there by
+ * tens of degrees; a wide vote still lands those pixels on the side's line.
+ */
+const HOUGH_SPREAD = 10;
+/** Lines kept from the Hough transform. */
+const MAX_LINES = 24;
+/** A line needs this many edge pixels, as a fraction of the short edge. */
+const MIN_LINE_VOTES = 0.1;
+/** An edge pixel belongs to a line when it is this close (px) and its gradient this close to the line's normal. */
+const LINE_BAND = 1.5;
+const LINE_ANGLE = (12 * Math.PI) / 180;
+/** Every side of a candidate needs this much of its in-frame length on edge pixels of its line. */
+const MIN_COVERAGE = 0.5;
+/** Corners may lie this far outside the frame (a page running out of shot), as a fraction of the frame. */
+const CORNER_SLACK = 0.15;
+/** Each corner's angle must be within this of a right angle: perspective bends them, it does not flatten them. */
+const MAX_CORNER_SKEW = (60 * Math.PI) / 180;
+/** How many of the best-covered candidates are put through edgeSupport. */
+const MAX_GATED = 40;
+/**
+ * A second passing quad with this share of the winner's covered edge length,
+ * and a corner this far (fraction of the short edge) from the winner's, makes
+ * the answer ambiguous. Closer than that it is the same outline found twice.
+ */
+const RIVAL_SCORE = 0.8;
+const RIVAL_DISTANCE = 0.05;
+
+/** Global Otsu split of a grey image: the threshold and the gap between the two class means. */
+function otsuSplit(grey) {
+  const threshold = otsuThreshold(grey);
+  let sumBright = 0, countBright = 0, sumDark = 0, countDark = 0;
+  for (let p = 0; p < grey.length; p++) {
+    if (grey[p] > threshold) { sumBright += grey[p]; countBright++; }
+    else { sumDark += grey[p]; countDark++; }
+  }
+  if (countBright === 0 || countDark === 0) return { threshold, separation: 0 };
+  return { threshold, separation: sumBright / countBright - sumDark / countDark };
+}
+
+/**
+ * Thin edges: Sobel on `level` smoothed once more, kept where the magnitude is at
+ * least minMag and a local maximum across the edge, and only where the edge is
+ * a step of the kind edgeSupport looks for: `level` `offset` px to the bright
+ * side beats the dark side, near and FAR_PROBE times further, by `step`.
+ * That throws out the two edges of every thin line (a wire, a pen stroke, a
+ * crease) before they can vote, so a busy background does not drown the page.
+ * Returns parallel arrays of x, y and gradient angle (radians, (-pi, pi]).
+ */
+function edgePixels(grey, level, width, height, minMag, offset, step) {
+  const s = boxMean(level, width, height, 1);
+  const n = width * height;
+  const gx = new Float32Array(n);
+  const gy = new Float32Array(n);
+  const mag = new Float32Array(n);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const p = y * width + x;
+      const a = s[p - width - 1], b = s[p - width], c = s[p - width + 1];
+      const d = s[p - 1], f = s[p + 1];
+      const g = s[p + width - 1], h = s[p + width], k = s[p + width + 1];
+      const vx = c + 2 * f + k - a - 2 * d - g;
+      const vy = g + 2 * h + k - a - 2 * b - c;
+      gx[p] = vx; gy[p] = vy; mag[p] = Math.hypot(vx, vy);
+    }
+  }
+  const xs = [], ys = [], angles = [];
+  for (let y = 2; y < height - 2; y++) {
+    for (let x = 2; x < width - 2; x++) {
+      const p = y * width + x;
+      const m = mag[p];
+      if (m < minMag) continue;
+      // Neighbours along the gradient, quantised to the nearest of 4 directions.
+      const ax = Math.abs(gx[p]), ay = Math.abs(gy[p]);
+      let q;
+      if (ay * 2.414 < ax) q = 1;
+      else if (ax * 2.414 < ay) q = width;
+      else q = gx[p] * gy[p] > 0 ? width + 1 : width - 1;
+      if (m < mag[p - q] || m <= mag[p + q]) continue;
+      const ux = gx[p] / m, uy = gy[p] / m;
+      const at = (d) => {
+        const sx = Math.round(x + ux * d), sy = Math.round(y + uy * d);
+        return sx < 0 || sy < 0 || sx >= width || sy >= height ? null : level[sy * width + sx];
+      };
+      const bright = at(offset), dark = at(-offset), far = at(-offset * FAR_PROBE);
+      if (bright === null || dark === null || bright - dark < step) continue;
+      if (far !== null && bright - far < step) continue;
+      xs.push(x); ys.push(y); angles.push(Math.atan2(gy[p], gx[p]));
+    }
+  }
+  return { xs, ys, angles };
+}
+
+/**
+ * Straight lines through the edge pixels. Each pixel votes only near its own
+ * gradient direction, so a textured background spreads its votes thinly while
+ * a long straight side piles them up. Each peak is then re-fitted by least
+ * squares to the edge pixels along it, and given a coverage profile: which
+ * 1px steps along the line actually have an edge pixel on it.
+ */
+function findLines(edges, width, height, minVotes) {
+  const NT = 180;
+  const diag = Math.ceil(Math.hypot(width, height));
+  // 2px distance bins: a long side a fraction of a degree off its bin's angle
+  // still lands in one or two of them rather than smearing across four.
+  const NR = diag + 1;
+  const cos = new Float64Array(NT), sin = new Float64Array(NT);
+  for (let t = 0; t < NT; t++) { cos[t] = Math.cos((t * Math.PI) / NT); sin[t] = Math.sin((t * Math.PI) / NT); }
+  const acc = new Int32Array(NT * NR);
+  const { xs, ys, angles } = edges;
+  for (let e = 0; e < xs.length; e++) {
+    let phi = angles[e];
+    if (phi < 0) phi += Math.PI;
+    const t0 = Math.round((phi / Math.PI) * NT);
+    for (let dt = -HOUGH_SPREAD; dt <= HOUGH_SPREAD; dt++) {
+      const t = (t0 + dt + NT) % NT;
+      acc[t * NR + Math.round((xs[e] * cos[t] + ys[e] * sin[t] + diag) / 2)]++;
+    }
+  }
+
+  const peaks = [];
+  for (let t = 0; t < NT; t++) {
+    for (let r = 0; r < NR; r++) {
+      const v = acc[t * NR + r];
+      if (v < minVotes) continue;
+      let isMax = true;
+      for (let dt = -2; dt <= 2 && isMax; dt++) {
+        const tt = t + dt;
+        if (tt < 0 || tt >= NT) continue;
+        for (let dr = -2; dr <= 2; dr++) {
+          const rr = r + dr;
+          if ((dt || dr) && rr >= 0 && rr < NR && acc[tt * NR + rr] > v) { isMax = false; break; }
+        }
+      }
+      if (isMax) peaks.push({ t, r: r * 2 - diag, v });
+    }
+  }
+  peaks.sort((a, b) => b.v - a.v);
+
+  const lines = [];
+  for (const pk of peaks) {
+    if (lines.length >= MAX_LINES) break;
+    const theta = (pk.t * Math.PI) / NT;
+    let nx = Math.cos(theta), ny = Math.sin(theta), rho = pk.r;
+    // Least-squares refit to the pixels on it, twice (the second pass on the refined line).
+    let members = [];
+    for (let pass = 0; pass < 2; pass++) {
+      members = [];
+      for (let e = 0; e < xs.length; e++) {
+        if (Math.abs(xs[e] * nx + ys[e] * ny - rho) > LINE_BAND + (pass ? 0 : 1)) continue;
+        let da = Math.abs(angles[e] - Math.atan2(ny, nx)) % (2 * Math.PI);
+        if (da > Math.PI) da = 2 * Math.PI - da;
+        if (Math.min(da, Math.PI - da) > LINE_ANGLE) continue;
+        members.push({ x: xs[e], y: ys[e], a: angles[e] });
+      }
+      if (members.length < minVotes / 2) break;
+      const fit = fitLine(members);
+      nx = -fit.dy; ny = fit.dx;
+      rho = fit.px * nx + fit.py * ny;
+    }
+    if (members.length < minVotes / 2) continue;
+    // Canonical form: normal angle in [0, pi).
+    if (ny < 0 || (ny === 0 && nx < 0)) { nx = -nx; ny = -ny; rho = -rho; }
+    const dup = lines.some((l) => Math.abs(l.nx * nx + l.ny * ny) > Math.cos((3 * Math.PI) / 180)
+      && Math.abs(l.rho - rho * Math.sign(l.nx * nx + l.ny * ny)) < 4);
+    if (dup) continue;
+    // Coverage profiles along the direction (-ny, nx), measured from the foot
+    // of the normal: one for edges brighter on the +normal side, one for the
+    // other. A page side only counts the edges that are brighter on its inside.
+    const covered = [new Uint8Array(2 * diag + 1), new Uint8Array(2 * diag + 1)];
+    for (const m of members) {
+      const side = Math.cos(m.a) * nx + Math.sin(m.a) * ny > 0 ? 0 : 1;
+      // Both neighbouring 1px steps: on a diagonal side the pixels are up to sqrt(2) apart.
+      const s = -m.x * ny + m.y * nx + diag;
+      covered[side][Math.floor(s)] = 1;
+      covered[side][Math.ceil(s)] = 1;
+    }
+    const prefix = covered.map((c) => {
+      const p = new Int32Array(c.length + 1);
+      for (let i = 0; i < c.length; i++) p[i + 1] = p[i] + c[i];
+      return p;
+    });
+    lines.push({ nx, ny, rho, prefix, diag });
+  }
+  return lines;
+}
+
+function meet(l1, l2) {
+  const det = l1.nx * l2.ny - l1.ny * l2.nx;
+  if (Math.abs(det) < 1e-6) return null;
+  return { x: (l1.rho * l2.ny - l2.rho * l1.ny) / det, y: (l2.rho * l1.nx - l1.rho * l2.nx) / det };
+}
+
+/**
+ * Share of the in-frame part of side a→b (lying on `line`) that has edge
+ * pixels under it brighter towards `inside`, and that in-frame length.
+ * Clipping to the frame keeps a page that runs out of shot from being
+ * punished for the part nobody can see.
+ */
+function sideCoverage(line, a, b, inside, width, height) {
+  const prefix = line.prefix[inside.x * line.nx + inside.y * line.ny > line.rho ? 0 : 1];
+  // Clip the segment to the frame (Liang-Barsky).
+  let t0 = 0, t1 = 1;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  for (const [p, q] of [[-dx, a.x], [dx, width - 1 - a.x], [-dy, a.y], [dy, height - 1 - a.y]]) {
+    if (p === 0) { if (q < 0) return { coverage: 0, length: 0 }; continue; }
+    const r = q / p;
+    if (p < 0) { if (r > t1) return { coverage: 0, length: 0 }; if (r > t0) t0 = r; }
+    else { if (r < t0) return { coverage: 0, length: 0 }; if (r < t1) t1 = r; }
+  }
+  const along = (pt) => -pt.x * line.ny + pt.y * line.nx;
+  const sa = along({ x: a.x + dx * t0, y: a.y + dy * t0 });
+  const sb = along({ x: a.x + dx * t1, y: a.y + dy * t1 });
+  const lo = Math.max(0, Math.round(Math.min(sa, sb)) + line.diag);
+  const hi = Math.min(prefix.length - 1, Math.round(Math.max(sa, sb)) + line.diag);
+  const length = hi - lo;
+  if (length <= 0) return { coverage: 0, length: 0 };
+  return { coverage: (prefix[hi] - prefix[lo]) / length, length };
+}
+
+/**
+ * The edge attempt: { quad, support } or { quad: null, reason }.
+ * `split` is the plain image's Otsu split, which sets the edge check's step
+ * exactly as it does for the brightness attempts.
+ */
+function edgeAttempt(grey, width, height, split) {
+  const { separation } = split;
+  if (separation < MIN_SEPARATION) return { quad: null, reason: `separation ${separation.toFixed(0)} < ${MIN_SEPARATION}` };
+  const shortEdge = Math.min(width, height);
+  const step = separation * EDGE_STEP;
+  const level = boxMean(grey, width, height, 1);
+  const offset = Math.max(2, Math.round(shortEdge * EDGE_OFFSET));
+  // A step of height s reads about 2.2s through the smoothing and Sobel; ask
+  // for half the step the honesty check will demand, so faint sides still vote.
+  const edges = edgePixels(grey, level, width, height, 2.2 * step * 0.5, offset, step);
+  const lines = findLines(edges, width, height, Math.max(12, shortEdge * MIN_LINE_VOTES));
+  if (lines.length < 4) return { quad: null, reason: `${lines.length} straight edges < 4` };
+
+  const frame = width * height;
+  const slackX = width * CORNER_SLACK, slackY = height * CORNER_SLACK;
+  const minSide = shortEdge * 0.1;
+  const candidates = [];
+  const L = lines.length;
+  // Every corner two lines could make, worked out once. Lines that cross at
+  // less than 90 - MAX_CORNER_SKEW degrees, or outside the frame and its
+  // slack, cannot be neighbouring sides; the corner angle of a quad is the
+  // angle its two lines cross at, so this is the whole angle check.
+  const minCross = Math.cos(Math.PI / 2 - MAX_CORNER_SKEW);
+  const cornerAt = new Array(L * L).fill(null);
+  for (let i = 0; i < L; i++) {
+    for (let j = i + 1; j < L; j++) {
+      if (Math.abs(lines[i].nx * lines[j].nx + lines[i].ny * lines[j].ny) > minCross) continue;
+      const c = meet(lines[i], lines[j]);
+      if (!c || c.x < -slackX || c.y < -slackY || c.x > width - 1 + slackX || c.y > height - 1 + slackY) continue;
+      cornerAt[i * L + j] = cornerAt[j * L + i] = c;
+    }
+  }
+  const tryQuad = (order) => {
+    const c0 = cornerAt[order[3] * L + order[0]];
+    const c1 = cornerAt[order[0] * L + order[1]];
+    const c2 = cornerAt[order[1] * L + order[2]];
+    const c3 = cornerAt[order[2] * L + order[3]];
+    if (!c0 || !c1 || !c2 || !c3) return;
+    const corners = [c0, c1, c2, c3];
+    if (!isConvex(corners)) return;
+    const area = quadArea(corners);
+    if (area < EDGE_MIN_AREA * frame || area > MAX_AREA * frame) return;
+    const centre = { x: (corners[0].x + corners[1].x + corners[2].x + corners[3].x) / 4, y: (corners[0].y + corners[1].y + corners[2].y + corners[3].y) / 4 };
+    let covered = 0;
+    let worst = 1;
+    for (let i = 0; i < 4; i++) {
+      // Side i runs from corner i to corner i+1 along line order[i].
+      const s = sideCoverage(lines[order[i]], corners[i], corners[(i + 1) % 4], centre, width, height);
+      if (s.length < minSide) return;
+      worst = Math.min(worst, s.coverage);
+      covered += s.coverage * s.length;
+    }
+    if (worst < MIN_COVERAGE) return;
+    candidates.push({ quad: corners, score: covered, worst });
+  };
+  for (let a = 0; a < L; a++) {
+    for (let b = a + 1; b < L; b++) {
+      for (let c = b + 1; c < L; c++) {
+        for (let d = c + 1; d < L; d++) {
+          // The three ways to split four lines into two pairs of opposite sides.
+          tryQuad([a, c, b, d]);
+          tryQuad([a, b, c, d]);
+          tryQuad([a, b, d, c]);
+        }
+      }
+    }
+  }
+  if (!candidates.length) return { quad: null, reason: `no quad of ${L} straight edges has every side ${MIN_COVERAGE * 100}% on an edge` };
+
+  // The honesty check, unchanged: edgeSupport with the brightness attempts'
+  // offset, step and MIN_SUPPORT. On top of it, the paper has to fill the quad
+  // as the bright region has to fill its quad there (MIN_FILL), and the best
+  // quad must be the only one: if a clearly different quad passes with nearly
+  // as much edge under it, which of the two is the page is a guess, and null
+  // is the honest answer.
+  candidates.sort((p, q) => q.score - p.score);
+  let closest = null;
+  const passed = [];
+  for (const cand of candidates.slice(0, MAX_GATED)) {
+    const quad = orderCorners(cand.quad);
+    const support = edgeSupport(level, width, height, quad, offset, step);
+    if (!closest || Math.min(...support) > Math.min(...closest.support)) closest = { quad, support };
+    if (Math.min(...support) < MIN_SUPPORT) continue;
+    const fill = paperShare(grey, width, height, quad, split.threshold);
+    if (fill < MIN_FILL) { closest = { quad, support, fill }; continue; }
+    passed.push({ quad, support, score: cand.score });
+  }
+  if (!passed.length) {
+    return {
+      quad: null,
+      reason: closest.fill !== undefined
+        ? `${candidates.length} edge quads, best passes the edge check but only ${closest.fill.toFixed(2)} of it is paper < ${MIN_FILL}`
+        : `${candidates.length} edge quads, best edge support ${closest.support.map((v) => v.toFixed(2)).join('/')} (a side below ${MIN_SUPPORT})`,
+    };
+  }
+  const [win] = passed;
+  const apart = shortEdge * RIVAL_DISTANCE;
+  const rival = passed.find((p) => p.score >= win.score * RIVAL_SCORE
+    && p.quad.some((c, i) => Math.hypot(c.x - win.quad[i].x, c.y - win.quad[i].y) > apart));
+  if (rival) {
+    const fmt = (q) => q.map((c) => `${c.x.toFixed(0)},${c.y.toFixed(0)}`).join(' ');
+    return { quad: null, reason: `two different edge quads pass: ${fmt(win.quad)} and ${fmt(rival.quad)}` };
+  }
+  const clamp = (v, hi) => Math.max(0, Math.min(hi, v));
+  return { quad: win.quad.map((p) => ({ x: clamp(p.x, width - 1), y: clamp(p.y, height - 1) })), support: win.support };
+}
+
+/** Share of the in-frame pixels inside a convex quad that are on the paper side of the Otsu threshold. */
+function paperShare(grey, width, height, quad, threshold) {
+  const xs = quad.map((p) => p.x);
+  const ys = quad.map((p) => p.y);
+  const x0 = Math.max(0, Math.floor(Math.min(...xs))), x1 = Math.min(width - 1, Math.ceil(Math.max(...xs)));
+  const y0 = Math.max(0, Math.floor(Math.min(...ys))), y1 = Math.min(height - 1, Math.ceil(Math.max(...ys)));
+  // orderCorners winds the quad clockwise on screen, so inside is where every cross product is >= 0.
+  let inside = 0, paper = 0;
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      let ok = true;
+      for (let i = 0; i < 4 && ok; i++) {
+        const a = quad[i], b = quad[(i + 1) % 4];
+        if ((b.x - a.x) * (y + 0.5 - a.y) - (b.y - a.y) * (x + 0.5 - a.x) < 0) ok = false;
+      }
+      if (!ok) continue;
+      inside++;
+      if (grey[y * width + x] > threshold) paper++;
+    }
+  }
+  return inside ? paper / inside : 0;
+}
+
 /**
  * Detect the page and say why: { quad, attempts: [{ lighting, reason?, support? }] }.
  * quad is null when no attempt passed. The reasons exist for the comparison
@@ -519,6 +900,10 @@ export function explainPageQuad(image) {
     attempts.push({ lighting, reason: result.reason, support: result.support });
     if (result.quad) return { quad: result.quad, attempts };
   }
+  // Only when brightness found nothing, so every page found before is found the same way.
+  const result = edgeAttempt(grey, width, height, otsuSplit(grey));
+  attempts.push({ lighting: 'plain, edges', reason: result.reason, support: result.support });
+  if (result.quad) return { quad: result.quad, attempts };
   return { quad: null, attempts };
 }
 
