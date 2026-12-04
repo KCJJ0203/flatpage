@@ -77,11 +77,23 @@ test('gives up when the bright region is too small to be the page', () => {
   assert.equal(detectPageQuad(small), null);
 });
 
-test('gives up when the bright region fills the whole frame', () => {
-  // A white page on a white desk: the bright class swallows everything, and a
-  // quad at the frame edges would be worse than the manual default.
-  const edgeToEdge = pageOnDesk(400, 300, q([0, 0], [399, 0], [399, 299], [0, 299]));
-  assert.equal(detectPageQuad(edgeToEdge), null);
+test('gives up on a blank frame with nothing printed on it', () => {
+  // A white page on a white desk: one brightness class and no print, so there
+  // is nothing to say where the page is. The manual default is the honest answer.
+  assert.equal(detectPageQuad(blank(400, 300, [235, 235, 235])), null);
+});
+
+test('a printed page that fills the whole frame comes back as the full frame', () => {
+  // Shot edge to edge, no desk in view. Closing joins the text into the paper,
+  // so the region is the whole frame. The old fallback was the inset default
+  // quad, which cut the text off at the margins.
+  const page = pageOnDesk(400, 300, q([0, 0], [399, 0], [399, 299], [0, 299]));
+  for (let y0 = 20; y0 < 280; y0 += 14) {
+    for (let y = y0; y < y0 + 4; y++) {
+      for (let x = 20; x < 380; x++) if ((x >> 3) % 3) setPixel(page, x, y, [30, 30, 30]);
+    }
+  }
+  assert.deepEqual(detectPageQuad(page), q([0, 0], [399, 0], [399, 299], [0, 299]));
 });
 
 test('never returns a self-intersecting or reflected quad', () => {

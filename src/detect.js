@@ -405,7 +405,16 @@ function attempt(grey, width, height) {
   if (!page) return { quad: null, reason: 'no bright region' };
   const share = page.length / n;
   if (share < MIN_AREA) return { quad: null, reason: `region ${(share * 100).toFixed(0)}% < ${MIN_AREA * 100}% of frame` };
-  if (share > MAX_AREA) return { quad: null, reason: `region ${(share * 100).toFixed(0)}% > ${MAX_AREA * 100}% of frame` };
+  // A region past the cap is a page shot edge to edge: the frame is its
+  // outline. There is print on it (the contrast check above passed), so this
+  // is not a blank white wall. Returning null here would send the user to the
+  // inset default quad, which crops off the text at the margins.
+  if (share > MAX_AREA) {
+    return {
+      quad: [{ x: 0, y: 0 }, { x: width - 1, y: 0 }, { x: width - 1, y: height - 1 }, { x: 0, y: height - 1 }],
+      reason: `region ${(share * 100).toFixed(0)}% > ${MAX_AREA * 100}% of frame: page fills the frame`,
+    };
+  }
 
   // The two ends of each row are all the hull needs; the boundary (any region
   // pixel with a neighbour outside it) is what the sides get re-fitted to.
