@@ -96,6 +96,37 @@ test('a printed page that fills the whole frame comes back as the full frame', (
   assert.deepEqual(detectPageQuad(page), q([0, 0], [399, 0], [399, 299], [0, 299]));
 });
 
+test('a page held over a busy background is not called full-frame', () => {
+  // Most of the frame is page, but a fine dark/grey poster shows round the
+  // edge and a soft shadow falls across the page. The plain pass fails the edge
+  // check; dividing out the lighting lifts the poster into the bright class and
+  // closing knits it to the page, so the region fills the frame. The frame's
+  // border is half poster, not paper, so the full frame must not come back.
+  const want = q([14, 14], [385, 14], [385, 285], [14, 285]);
+  const img = pageOnDesk(400, 300, want, { paper: 235, desk: 40 });
+  for (let y = 0; y < 300; y++) {
+    for (let x = 0; x < 400; x++) {
+      if (!insideQuad(want, x + 0.5, y + 0.5) && (Math.floor(x / 3) + Math.floor(y / 3)) % 2 === 0) {
+        setPixel(img, x, y, [120, 120, 120]);
+      }
+    }
+  }
+  for (let y0 = 30; y0 < 270; y0 += 14) {
+    for (let y = y0; y < y0 + 4; y++) {
+      for (let x = 30; x < 370; x++) if ((x >> 3) % 3) setPixel(img, x, y, [30, 30, 30]);
+    }
+  }
+  const shadowed = shade(img, (x, y) => {
+    const t = Math.max(0, Math.min(1, ((y / 300 - x / 400) + 0.12) / 0.24));
+    return 1 - 0.6 * t * t * (3 - 2 * t);
+  });
+  const got = detectPageQuad(shadowed);
+  if (got) {
+    assert.ok(maxCornerError(got, want) <= 5,
+      `a quad was returned, so it has to be the page: ${JSON.stringify(explainPageQuad(shadowed).attempts)}`);
+  }
+});
+
 test('never returns a self-intersecting or reflected quad', () => {
   const want = q([70, 44], [338, 26], [370, 268], [46, 246]);
   const got = detectPageQuad(pageOnDesk(400, 300, want));

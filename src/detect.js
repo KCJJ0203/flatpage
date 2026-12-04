@@ -62,6 +62,10 @@ const MIN_SUPPORT = 0.6;
 const REFIT_BAND = 0.03;
 /** Box radius of the lighting estimate, as a fraction of the short edge. */
 const LIGHTING_RADIUS = 0.125;
+/** Width of the frame's outer band checked for paper, as a fraction of the short edge. */
+const BORDER_BAND = 0.03;
+/** A full-frame answer needs at least this share of that band on the bright side. */
+const MIN_BORDER_PAPER = 0.8;
 
 const luma = (data, i) => (data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114) / 1000;
 
@@ -376,8 +380,11 @@ function divideOutLighting(grey, width, height) {
   return out;
 }
 
-/** One detection attempt on one grey image. Returns { quad } or { quad: null, reason }. */
-function attempt(grey, width, height) {
+/**
+ * One detection attempt on one grey image. Returns { quad } or { quad: null, reason }.
+ * checkBorder: only call the page full-frame if the frame's border is paper.
+ */
+function attempt(grey, width, height, checkBorder) {
   const n = width * height;
   const shortEdge = Math.min(width, height);
   const threshold = otsuThreshold(grey);
@@ -410,9 +417,29 @@ function attempt(grey, width, height) {
   // is not a blank white wall. Returning null here would send the user to the
   // inset default quad, which crops off the text at the margins.
   if (share > MAX_AREA) {
+    const reason = `region ${(share * 100).toFixed(0)}% > ${MAX_AREA * 100}% of frame`;
+    // Unless the frame's own border is not paper. A page held over a busy
+    // poster gets there too once the lighting is divided out: the poster is
+    // lifted into the bright class and closing knits it to the page. Before
+    // closing, a real full-frame page is bright almost all the way round the
+    // border (only print touches it); a busy background is half dark.
+    if (checkBorder) {
+      const band = Math.max(1, Math.round(shortEdge * BORDER_BAND));
+      let inBand = 0, paper = 0;
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          if (x >= band && x < width - band && y >= band && y < height - band) continue;
+          inBand++;
+          if (grey[y * width + x] > threshold) paper++;
+        }
+      }
+      if (paper / inBand < MIN_BORDER_PAPER) {
+        return { quad: null, reason: `${reason}, but border only ${(paper / inBand).toFixed(2)} paper < ${MIN_BORDER_PAPER}` };
+      }
+    }
     return {
       quad: [{ x: 0, y: 0 }, { x: width - 1, y: 0 }, { x: width - 1, y: height - 1 }, { x: 0, y: height - 1 }],
-      reason: `region ${(share * 100).toFixed(0)}% > ${MAX_AREA * 100}% of frame: page fills the frame`,
+      reason: `${reason}: page fills the frame`,
     };
   }
 
@@ -482,8 +509,13 @@ export function explainPageQuad(image) {
   for (let i = 0, p = 0; i < data.length; i += 4, p++) grey[p] = luma(data, i);
 
   const attempts = [];
-  for (const [lighting, prepare] of [['plain', (g) => g], ['lighting divided out', (g) => divideOutLighting(g, width, height)]]) {
-    const result = attempt(prepare(grey), width, height);
+  // The plain pass may call the page full-frame freely; the divided pass, which
+  // can lift a dark background into the bright class, has to show paper at the border.
+  for (const [lighting, prepare, checkBorder] of [
+    ['plain', (g) => g, false],
+    ['lighting divided out', (g) => divideOutLighting(g, width, height), true],
+  ]) {
+    const result = attempt(prepare(grey), width, height, checkBorder);
     attempts.push({ lighting, reason: result.reason, support: result.support });
     if (result.quad) return { quad: result.quad, attempts };
   }
